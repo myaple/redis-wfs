@@ -1,0 +1,28 @@
+[package]
+name = "wfs-bench"
+description = "Synthetic data loader and HTTP load generator for redis-wfs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wfs-bench"
+path = "src/main.rs"
+
+[dependencies]
+wfs-core.workspace = true
+wfs-redis.workspace = true
+wfs-server = { path = "../wfs-server" }
+redis.workspace = true
+tokio.workspace = true
+clap.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+serde_json.workspace = true
+percent-encoding.workspace = true
+
+[lints]
+workspace = true

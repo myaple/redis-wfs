@@ -1,0 +1,25 @@
+[package]
+name = "wfs-protocol"
+description = "OGC WFS 1.1.0 / 2.0.0 protocol layer (KVP + XML requests, GML/GeoJSON encoders) for redis-wfs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+wfs-core.workspace = true
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+percent-encoding.workspace = true
+ryu.workspace = true
+itoa.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

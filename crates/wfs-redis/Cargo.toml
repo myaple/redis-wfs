@@ -1,0 +1,25 @@
+[package]
+name = "wfs-redis"
+description = "Redis-backed FeatureStore for redis-wfs: time-bucketed, Z-order spatial indexing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+wfs-core.workspace = true
+async-trait.workspace = true
+redis.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+tracing.workspace = true
+itoa.workspace = true
+ryu.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true }

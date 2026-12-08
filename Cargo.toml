@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = ["crates/wfs-core", "crates/wfs-redis", "crates/wfs-protocol", "crates/wfs-server", "crates/wfs-bench"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/myaple/redis-wfs"
+
+[workspace.dependencies]
+wfs-core = { path = "crates/wfs-core" }
+wfs-redis = { path = "crates/wfs-redis" }
+wfs-protocol = { path = "crates/wfs-protocol" }
+async-trait = "0.1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+toml = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
+redis = { version = "1.8", default-features = false, features = ["aio", "tokio-comp", "connection-manager"] }
+poem = "3.1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+poem-openapi = { version = "5.1", features = ["swagger-ui"] }
+quick-xml = "0.38"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+itoa = "1"
+ryu = "1"
+bytes = "1"
+futures = "0.3"
+percent-encoding = "2"
+clap = { version = "4", features = ["derive", "env"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+http-body-util = "0.1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+opt-level = 3
+debug = false
+
+[profile.bench]
+inherits = "release"
