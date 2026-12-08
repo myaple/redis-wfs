@@ -230,14 +230,25 @@ struct BucketPlan {
     best: usize,
 }
 
+/// Index members of a bucket that are all known matches, listed only if the
+/// requested page needs that bucket.
+enum Deferred {
+    /// An interior spatial range.
+    Geo(CodeRange),
+    /// The range of an exact numeric driver.
+    Numeric(usize),
+    /// The value sets of an exact tag driver.
+    Tag(usize, Vec<String>),
+}
+
 /// Output of the candidate gather.
 struct Gathered {
     cands: Vec<Candidate>,
     /// Known matches counted from index cardinalities without listing them.
     counted: u64,
-    /// Interior spatial ranges of time-covered buckets whose members are all known
-    /// matches, listed only when the page needs them: (bucket, range, count).
-    deferred: Vec<(usize, CodeRange, u64)>,
+    /// Index ranges of time-covered buckets whose members are all known matches,
+    /// listed only when the page needs them: (bucket, source, count).
+    deferred: Vec<(usize, Deferred, u64)>,
 }
 
 struct Candidate {
@@ -250,6 +261,9 @@ struct Candidate {
     score: Option<f64>,
     /// Known to match once its timestamp is checked against the time window.
     tcheck: bool,
+    /// The bounding box condition cannot be decided from the indexes (boundary cell
+    /// or non-point geometry): the record must be read.
+    bbox_open: bool,
 }
 
 enum PointClass {
@@ -638,10 +652,10 @@ impl Ctx<'_> {
         // Scores are requested only where they are used: Redis spends far more time
         // formatting scores than listing members.
         let sidx = self.sort_index();
-        let mut deferred: Vec<(usize, CodeRange, u64)> = Vec::new();
+        let mut deferred: Vec<(usize, Deferred, u64)> = Vec::new();
         let mut pipe = Pipeline::new();
         // per command: (bucket index, known by driver, spatial, with scores, time check)
-        let mut meta: Vec<(usize, bool, bool, bool, bool)> = Vec::new();
+        let mut meta: Vec<(usize, bool, bool, bool, bool, bool)> = Vec::new();
         let mut counted = 0u64;
         for (bi, bp) in plans.iter().enumerate() {
             let d = &drivers[bp.best];
@@ -657,6 +671,20 @@ impl Ctx<'_> {
                     // The cardinality estimate is the exact count.
                     counted += bp.estimates[bp.best].max(0) as u64;
                 }
+                Driver::Numeric { field } if exact && defer_interior => {
+                    deferred.push((
+                        bi,
+                        Deferred::Numeric(*field),
+                        bp.estimates[bp.best].max(0) as u64,
+                    ));
+                }
+                Driver::Tag { field, values } if exact && defer_interior => {
+                    deferred.push((
+                        bi,
+                        Deferred::Tag(*field, values.clone()),
+                        bp.estimates[bp.best].max(0) as u64,
+                    ));
+                }
                 Driver::Time => {
                     let scored = sidx == Some(SortIndex::Time);
                     let cmd = pipe
@@ -667,7 +695,7 @@ impl Ctx<'_> {
                     if scored {
                         cmd.arg("WITHSCORES");
                     }
-                    meta.push((bi, exact, false, scored, tcheck));
+                    meta.push((bi, exact, false, scored, tcheck, false));
                 }
                 Driver::Spatial => {
                     let gk = keys.geo_index(bp.id);
@@ -680,7 +708,7 @@ impl Ctx<'_> {
                             continue;
                         }
                         if exact && r.interior && defer_interior {
-                            deferred.push((bi, *r, n as u64));
+                            deferred.push((bi, Deferred::Geo(*r), n as u64));
                             continue;
                         }
                         // Interior members need no classification.
@@ -689,7 +717,14 @@ impl Ctx<'_> {
                         if scored {
                             cmd.arg("WITHSCORES");
                         }
-                        meta.push((bi, exact && r.interior, true, scored, tcheck && r.interior));
+                        meta.push((
+                            bi,
+                            exact && r.interior,
+                            true,
+                            scored,
+                            tcheck && r.interior,
+                            r.interior,
+                        ));
                     }
                 }
                 Driver::Numeric { field } => {
@@ -703,13 +738,13 @@ impl Ctx<'_> {
                     if scored {
                         cmd.arg("WITHSCORES");
                     }
-                    meta.push((bi, exact, false, scored, tcheck));
+                    meta.push((bi, exact, false, scored, tcheck, false));
                 }
                 Driver::Tag { field, values } => {
                     let fname = &self.layer.def.fields[*field].name;
                     for v in values {
                         pipe.cmd("SMEMBERS").arg(keys.tag_index(bp.id, fname, v));
-                        meta.push((bi, exact, false, false, tcheck));
+                        meta.push((bi, exact, false, false, tcheck, false));
                     }
                 }
             }
@@ -729,14 +764,18 @@ impl Ctx<'_> {
         let mut conn = self.conn();
         let replies: Vec<RV> = pipe.query_async(&mut conn).await.map_err(backend)?;
         let mut out = Vec::new();
-        for (reply, (bucket, known, spatial, scored, tcheck)) in replies.into_iter().zip(meta) {
+        for (reply, (bucket, known, spatial, scored, tcheck, interior)) in
+            replies.into_iter().zip(meta)
+        {
             for (id, score) in as_members(reply, scored) {
                 let mut known = known;
                 let mut tcheck = tcheck;
+                let mut bbox_open = spatial && !interior;
                 if spatial && let (Some(q), Some(s)) = (&qbox, score) {
                     match q.classify(s as u64) {
                         PointClass::Outside => continue,
                         PointClass::Inside => {
+                            bbox_open = false;
                             known |= exact_spatial[bucket];
                             tcheck |= !known && tcheck_spatial;
                         }
@@ -753,6 +792,7 @@ impl Ctx<'_> {
                     known,
                     score: if spatial { None } else { score },
                     tcheck,
+                    bbox_open,
                 });
             }
         }
@@ -772,14 +812,57 @@ impl Ctx<'_> {
             return self.by_ids(ids).await;
         }
         let drivers = self.drivers(&hints);
-        let ranges = match hints.bbox {
-            Some(b) => {
-                let ext = self.layer.cfg.max_feature_extent_deg.max(0.0);
-                morton::decompose(&b.buffered(ext, ext), self.store.cfg.max_spatial_ranges)
-            }
+        let search_box = hints.bbox.map(|b| {
+            let ext = self.layer.cfg.max_feature_extent_deg.max(0.0);
+            b.buffered(ext, ext)
+        });
+        let mut ranges = match search_box {
+            Some(b) => morton::decompose(&b, self.store.cfg.max_spatial_ranges),
             None => vec![],
         };
-        let plans = self.plan_buckets(&drivers, &ranges).await?;
+        let mut plans = self.plan_buckets(&drivers, &ranges).await?;
+        // Top-k by a numeric index needs neither the refined spatial counts nor a
+        // full gather.
+        if !self.p.hits_only
+            && !plans.is_empty()
+            && let Some(SortIndex::Numeric(f)) = self.sort_index()
+            && self.index_checkable()
+        {
+            let sum_best: i64 = plans.iter().map(|b| b.estimates[b.best]).sum();
+            if let Some(r) = self.topk_walk(f, &plans, sum_best.max(10_000)).await? {
+                return Ok(r);
+            }
+        }
+        // Adaptive refinement: members of edge ranges must be listed (and classified)
+        // one by one, while a range costs one ZCOUNT whatever it holds. When the edges
+        // are dense, a finer decomposition is far cheaper overall. With R ranges per
+        // bucket and B buckets, counting costs ~R*B and listing ~E*R0/R, minimised at
+        // R ~ sqrt(E*R0/(c*B)) for a ZCOUNT/member cost ratio c ~ 6.
+        if let Some(b) = search_box {
+            let edge: i64 = plans
+                .iter()
+                .filter(|bp| matches!(drivers[bp.best], Driver::Spatial))
+                .flat_map(|bp| ranges.iter().zip(&bp.range_counts))
+                .filter(|(r, _)| !r.interior)
+                .map(|(_, &n)| n)
+                .sum();
+            let buckets = plans
+                .iter()
+                .filter(|bp| matches!(drivers[bp.best], Driver::Spatial))
+                .count()
+                .max(1);
+            let r0 = ranges.len().max(1) as f64;
+            let target = ((edge as f64 * r0 / (6.0 * buckets as f64)).sqrt() as usize).min(
+                self.store
+                    .cfg
+                    .max_refined_ranges
+                    .max(self.store.cfg.max_spatial_ranges),
+            );
+            if target as f64 > r0 * 1.5 {
+                ranges = morton::decompose(&b, target);
+                plans = self.plan_buckets(&drivers, &ranges).await?;
+            }
+        }
         if plans.is_empty() {
             return Ok(self.finish(vec![], Some(0)));
         }
@@ -812,7 +895,9 @@ impl Ctx<'_> {
         if time_sorted && !self.p.hits_only {
             let need = self.p.start_index.saturating_add(self.p.count) as f64;
             let expected_scan = need * sum_time as f64 / (sum_best.max(1) as f64);
-            if expected_scan <= sum_best as f64 * 0.5 || sum_best == sum_time {
+            // Streaming reads (GET + decode) every scanned record; gathering lists index
+            // members, roughly an order of magnitude cheaper per candidate.
+            if expected_scan <= sum_best as f64 * 0.1 || sum_best == sum_time {
                 return self.stream_by_time(&plans, false, sum_time).await;
             }
         }
@@ -1009,13 +1094,189 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// Whether every condition of the filter can be checked against the indexes.
+    fn index_checkable(&self) -> bool {
+        let h = &self.p.hints;
+        let def = &self.layer.def;
+        !h.residual
+            && h.ids.is_none()
+            && h.ranges.iter().all(|r| {
+                Some(r.field) == self.time_field || def.fields[r.field].index == IndexKind::Numeric
+            })
+            && h.equals
+                .iter()
+                .all(|(f, _)| def.fields[*f].index == IndexKind::Tag)
+            && (h.bbox.is_none() || h.bbox_exact)
+    }
+
+    /// Settle undecided candidates by checking each filter condition the bucket's
+    /// driver did not already enforce against its index (`ZMSCORE` for time, numeric
+    /// and spatial scores, `SMISMEMBER` for tags) instead of reading the records.
+    /// Candidates that fail any condition are dropped; those whose bounding box cannot
+    /// be decided from the index (boundary cells, non-point layers) stay undecided.
+    async fn resolve_by_index(
+        &self,
+        cands: &mut Vec<Candidate>,
+        drivers: &[Driver],
+        plans: &[BucketPlan],
+    ) -> Result<(), StoreError> {
+        if !self.index_checkable() {
+            return Ok(());
+        }
+        #[derive(Clone, Copy)]
+        enum Check {
+            Time,
+            Num(usize),
+            Tag(usize),
+            Geo,
+        }
+        let h = &self.p.hints;
+        let keys = &self.layer.keys;
+        let def = &self.layer.def;
+        let qbox = self.point_box();
+        let (tlo, thi) = self.time_bounds();
+        let mut per_bucket: Vec<Vec<usize>> = vec![Vec::new(); plans.len()];
+        for (i, c) in cands.iter().enumerate() {
+            if !c.known {
+                per_bucket[c.bucket].push(i);
+            }
+        }
+        let mut pipe = Pipeline::new();
+        let mut layout: Vec<(Check, &[usize])> = Vec::new();
+        for (b, idx) in per_bucket.iter().enumerate() {
+            if idx.is_empty() {
+                continue;
+            }
+            let bp = &plans[b];
+            let driver = &drivers[bp.best];
+            let mut checks: Vec<(Check, String)> = Vec::new();
+            if (tlo.is_some() || thi.is_some())
+                && !bp.time_covered
+                && !matches!(driver, Driver::Time)
+            {
+                checks.push((Check::Time, keys.time_index(bp.id)));
+            }
+            for r in &h.ranges {
+                if Some(r.field) == self.time_field
+                    || matches!(driver, Driver::Numeric { field } if *field == r.field)
+                {
+                    continue;
+                }
+                checks.push((
+                    Check::Num(r.field),
+                    keys.numeric_index(bp.id, &def.fields[r.field].name),
+                ));
+            }
+            for (slot, (f, vals)) in h.equals.iter().enumerate() {
+                if matches!(driver, Driver::Tag { field, .. } if field == f) {
+                    continue;
+                }
+                for v in vals {
+                    checks.push((
+                        Check::Tag(slot),
+                        keys.tag_index(bp.id, &def.fields[*f].name, &v.to_text()),
+                    ));
+                }
+            }
+            if h.bbox.is_some() && !matches!(driver, Driver::Spatial) {
+                checks.push((Check::Geo, keys.geo_index(bp.id)));
+            }
+            for part in idx.chunks(10_000) {
+                for (check, key) in &checks {
+                    let cmd = pipe.cmd(if matches!(check, Check::Tag(_)) {
+                        "SMISMEMBER"
+                    } else {
+                        "ZMSCORE"
+                    });
+                    cmd.arg(key);
+                    for &i in part {
+                        cmd.arg(&*cands[i].id);
+                    }
+                    layout.push((*check, part));
+                }
+            }
+        }
+        if layout.is_empty() {
+            return Ok(());
+        }
+        let within = |v: f64, lo: Option<Bound>, hi: Option<Bound>| {
+            lo.is_none_or(|l| v > l.value || (l.inclusive && v >= l.value))
+                && hi.is_none_or(|h| v < h.value || (h.inclusive && v <= h.value))
+        };
+        let slots = h.equals.len();
+        let mut fail = vec![false; cands.len()];
+        let mut open: Vec<bool> = cands.iter().map(|c| c.bbox_open).collect();
+        // Tag slots that were checked (per candidate) and hit.
+        let mut tag_checked = vec![false; cands.len() * slots];
+        let mut tag_hit = vec![false; cands.len() * slots];
+        let mut conn = self.conn();
+        let replies: Vec<RV> = pipe.query_async(&mut conn).await.map_err(backend)?;
+        for (reply, (check, part)) in replies.into_iter().zip(layout) {
+            let RV::Array(vals) = reply else {
+                return Err(StoreError::Backend(
+                    "unexpected reply to an index check".into(),
+                ));
+            };
+            for (&i, v) in part.iter().zip(vals.iter()) {
+                match check {
+                    Check::Time => {
+                        if !score_of(v).is_some_and(|t| within(t, tlo, thi)) {
+                            fail[i] = true;
+                        }
+                    }
+                    Check::Num(f) => {
+                        let r = h.range_for(f);
+                        let ok = score_of(v)
+                            .is_some_and(|x| within(x, r.and_then(|r| r.lo), r.and_then(|r| r.hi)));
+                        if !ok {
+                            fail[i] = true;
+                        }
+                    }
+                    Check::Tag(slot) => {
+                        tag_checked[i * slots + slot] = true;
+                        if matches!(v, RV::Int(1) | RV::Boolean(true)) {
+                            tag_hit[i * slots + slot] = true;
+                        }
+                    }
+                    Check::Geo => match (score_of(v), &qbox) {
+                        (Some(code), Some(q)) => match q.classify(code as u64) {
+                            PointClass::Outside => fail[i] = true,
+                            PointClass::Inside => {}
+                            PointClass::Edge => open[i] = true,
+                        },
+                        _ => open[i] = true,
+                    },
+                }
+            }
+        }
+        for i in 0..cands.len() {
+            if cands[i].known {
+                continue;
+            }
+            if (0..slots).any(|s| tag_checked[i * slots + s] && !tag_hit[i * slots + s]) {
+                fail[i] = true;
+            }
+            if !fail[i] && !open[i] {
+                cands[i].known = true;
+            }
+        }
+        let mut i = 0;
+        cands.retain(|_| {
+            i += 1;
+            !fail[i - 1]
+        });
+        Ok(())
+    }
+
     /// Drop candidates that are not known matches and fail the filter.
     async fn resolve_unknown(
         &self,
         cands: &mut Vec<Candidate>,
+        drivers: &[Driver],
         plans: &[BucketPlan],
     ) -> Result<(), StoreError> {
         self.resolve_time(cands, plans).await?;
+        self.resolve_by_index(cands, drivers, plans).await?;
         let unknown: Vec<Box<str>> = cands
             .iter()
             .filter(|c| !c.known)
@@ -1036,6 +1297,152 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// Top-k by a numeric index: walk every bucket's index of the sort field in sort
+    /// order, a growing chunk at a time, verifying the other conditions against the
+    /// indexes, until no bucket can still contribute to the requested page (threshold
+    /// algorithm). Reads a few thousand index entries where gathering all matches
+    /// would read every one of them. `None` means "use the general path" (it cannot
+    /// be applied, nulls could sort first, or the walk would not be cheaper).
+    /// `numberMatched` is reported as unknown.
+    async fn topk_walk(
+        &self,
+        field: usize,
+        plans: &[BucketPlan],
+        budget: i64,
+    ) -> Result<Option<QueryResult>, StoreError> {
+        let desc = self.p.sort[0].1;
+        let keys = &self.layer.keys;
+        let fname = &self.layer.def.fields[field].name;
+        let need = self.p.start_index.saturating_add(self.p.count) as usize;
+        if need == 0 || need > 10_000 {
+            return Ok(None);
+        }
+        let range = self.p.hints.range_for(field).copied();
+        let (lo, hi) = (
+            lo_arg(range.and_then(|r| r.lo)),
+            hi_arg(range.and_then(|r| r.hi)),
+        );
+        // Records without a value are absent from the index and sort first when
+        // ascending: only walk ascending if no bucket has any.
+        if !desc && range.is_none() {
+            let mut pipe = Pipeline::new();
+            for bp in plans {
+                pipe.cmd("ZCARD").arg(keys.time_index(bp.id));
+                pipe.cmd("ZCARD").arg(keys.numeric_index(bp.id, fname));
+            }
+            let mut conn = self.conn();
+            let cards: Vec<i64> = pipe.query_async(&mut conn).await.map_err(backend)?;
+            if cards.chunks(2).any(|c| c[0] != c[1]) {
+                return Ok(None);
+            }
+        }
+        let walk_drivers = [Driver::Numeric { field }];
+        let walk_plans: Vec<BucketPlan> = plans
+            .iter()
+            .map(|bp| BucketPlan {
+                id: bp.id,
+                time_covered: bp.time_covered,
+                estimates: vec![0],
+                range_counts: vec![],
+                best: 0,
+            })
+            .collect();
+        let mut offset = vec![0u64; plans.len()];
+        // Score of the last entry read per bucket; None once the bucket is exhausted.
+        let mut frontier: Vec<Option<f64>> = vec![
+            Some(if desc {
+                f64::INFINITY
+            } else {
+                f64::NEG_INFINITY
+            });
+            plans.len()
+        ];
+        let mut matched: Vec<Candidate> = Vec::new();
+        let mut chunk = ((need * 4) / plans.len().max(1)).clamp(64, 4096) as u64;
+        let mut walked = 0i64;
+        let worse = |a: f64, b: f64| if desc { a < b } else { a > b };
+        loop {
+            let active: Vec<usize> = (0..plans.len())
+                .filter(|&b| frontier[b].is_some())
+                .collect();
+            if active.is_empty() {
+                break;
+            }
+            let mut pipe = Pipeline::new();
+            for &b in &active {
+                let key = keys.numeric_index(plans[b].id, fname);
+                if desc {
+                    pipe.cmd("ZREVRANGEBYSCORE").arg(key).arg(&hi).arg(&lo);
+                } else {
+                    pipe.cmd("ZRANGEBYSCORE").arg(key).arg(&lo).arg(&hi);
+                }
+                pipe.arg("WITHSCORES")
+                    .arg("LIMIT")
+                    .arg(offset[b])
+                    .arg(chunk);
+            }
+            let mut conn = self.conn();
+            let replies: Vec<RV> = pipe.query_async(&mut conn).await.map_err(backend)?;
+            let mut fresh = Vec::new();
+            for (&b, reply) in active.iter().zip(replies) {
+                let members = as_members(reply, true);
+                offset[b] += members.len() as u64;
+                walked += members.len() as i64;
+                frontier[b] = if (members.len() as u64) < chunk {
+                    None
+                } else {
+                    members.last().and_then(|m| m.1)
+                };
+                fresh.extend(members.into_iter().map(|(id, score)| Candidate {
+                    id,
+                    bucket: b,
+                    known: false,
+                    score,
+                    tcheck: false,
+                    bbox_open: false,
+                }));
+            }
+            self.resolve_unknown(&mut fresh, &walk_drivers, &walk_plans)
+                .await?;
+            matched.extend(fresh);
+            if matched.len() >= need {
+                let mut scores: Vec<f64> = matched.iter().filter_map(|c| c.score).collect();
+                let (_, kth, _) = scores.select_nth_unstable_by(need - 1, |a, b| {
+                    let o = a.total_cmp(b);
+                    if desc { o.reverse() } else { o }
+                });
+                let kth = *kth;
+                // Done when every bucket is exhausted or strictly past the k-th score.
+                if frontier.iter().all(|f| f.is_none_or(|s| worse(s, kth))) {
+                    break;
+                }
+            }
+            if walked > budget {
+                return Ok(None);
+            }
+            chunk = (chunk * 2).min(50_000);
+        }
+        if desc && matched.len() < need && frontier.iter().all(|f| f.is_none()) {
+            // Fewer valued matches than the page: records without a value (sorted last)
+            // could be needed; the general path handles them.
+            return Ok(None);
+        }
+        matched.sort_unstable_by(|a, b| {
+            let o = a
+                .score
+                .unwrap_or(f64::NAN)
+                .total_cmp(&b.score.unwrap_or(f64::NAN));
+            let o = if desc { o.reverse() } else { o };
+            o.then_with(|| natural_id_cmp(&a.id, &b.id))
+        });
+        let (s, e) = self.page_bounds(matched.len());
+        let ids: Vec<Box<str>> = matched[s..e].iter().map(|c| c.id.clone()).collect();
+        let page = self
+            .fetch(ids, &self.p.selected_fields, self.p.include_geometry)
+            .await?;
+        Ok(Some(self.finish(page, None)))
+    }
+
     /// Collect candidates from the best driver per bucket, filter, sort, page.
     async fn gather_and_sort(
         &self,
@@ -1054,7 +1461,7 @@ impl Ctx<'_> {
             .await?;
         let mut cands = g.cands;
         if self.p.hits_only {
-            self.resolve_unknown(&mut cands, plans).await?;
+            self.resolve_unknown(&mut cands, drivers, plans).await?;
             return Ok(self.finish(vec![], Some(g.counted + cands.len() as u64)));
         }
         if sidx.is_some() || self.p.sort.is_empty() {
@@ -1109,12 +1516,12 @@ impl Ctx<'_> {
     async fn sort_by_index(
         &self,
         mut cands: Vec<Candidate>,
-        deferred: Vec<(usize, CodeRange, u64)>,
+        deferred: Vec<(usize, Deferred, u64)>,
         sidx: Option<SortIndex>,
         drivers: &[Driver],
         plans: &[BucketPlan],
     ) -> Result<QueryResult, StoreError> {
-        self.resolve_unknown(&mut cands, plans).await?;
+        self.resolve_unknown(&mut cands, drivers, plans).await?;
         let deferred_total: u64 = deferred.iter().map(|d| d.2).sum();
         let matched = cands.len() as u64 + deferred_total;
         let (mut s, mut e) = self.page_bounds(matched as usize);
@@ -1170,12 +1577,36 @@ impl Ctx<'_> {
             // List the deferred interior ranges of the buckets on the page.
             let mut pipe = Pipeline::new();
             let mut owners = Vec::new();
-            for (b, r, _) in deferred.iter().filter(|d| keep[d.0]) {
-                pipe.cmd("ZRANGEBYSCORE")
-                    .arg(self.layer.keys.geo_index(plans[*b].id))
-                    .arg(r.lo)
-                    .arg(r.hi);
-                owners.push(*b);
+            let keys = &self.layer.keys;
+            for (b, src, _) in deferred.iter().filter(|d| keep[d.0]) {
+                let bucket = plans[*b].id;
+                match src {
+                    Deferred::Geo(r) => {
+                        pipe.cmd("ZRANGEBYSCORE")
+                            .arg(keys.geo_index(bucket))
+                            .arg(r.lo)
+                            .arg(r.hi);
+                        owners.push(*b);
+                    }
+                    Deferred::Numeric(f) => {
+                        let r = self.p.hints.range_for(*f);
+                        pipe.cmd("ZRANGEBYSCORE")
+                            .arg(keys.numeric_index(bucket, &self.layer.def.fields[*f].name))
+                            .arg(lo_arg(r.and_then(|r| r.lo)))
+                            .arg(hi_arg(r.and_then(|r| r.hi)));
+                        owners.push(*b);
+                    }
+                    Deferred::Tag(f, values) => {
+                        for v in values {
+                            pipe.cmd("SMEMBERS").arg(keys.tag_index(
+                                bucket,
+                                &self.layer.def.fields[*f].name,
+                                v,
+                            ));
+                            owners.push(*b);
+                        }
+                    }
+                }
             }
             if !owners.is_empty() {
                 let mut conn = self.conn();
@@ -1187,6 +1618,7 @@ impl Ctx<'_> {
                         known: true,
                         score: None,
                         tcheck: false,
+                        bbox_open: false,
                     }));
                 }
             }

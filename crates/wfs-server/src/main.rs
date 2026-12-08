@@ -8,7 +8,7 @@ use wfs_server::{Config, app_from_config};
 
 /// redis-wfs: an OGC WFS 1.1.0 / 2.0.0 server for data held in Redis.
 #[derive(Parser, Debug)]
-#[command(version, about)]
+#[command(name = "redis-wfs", version, about)]
 struct Args {
     /// Configuration file (TOML).
     #[arg(short, long, env = "WFS_CONFIG", default_value = "config/example.toml")]

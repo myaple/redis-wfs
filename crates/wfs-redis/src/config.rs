@@ -131,6 +131,13 @@ pub struct RedisStoreConfig {
     /// Max spatial index ranges per bucket scan.
     #[serde(default = "default_ranges")]
     pub max_spatial_ranges: usize,
+    /// Upper bound for the adaptive refinement of dense bounding boxes.
+    #[serde(default = "default_refined_ranges")]
+    pub max_refined_ranges: usize,
+}
+
+fn default_refined_ranges() -> usize {
+    1024
 }
 
 fn default_url() -> String {
@@ -160,6 +167,7 @@ impl Default for RedisStoreConfig {
         RedisStoreConfig {
             url: default_url(),
             replica_urls: Vec::new(),
+            max_refined_ranges: default_refined_ranges(),
             pool_size: default_pool(),
             default_count: default_count(),
             max_count: default_max_count(),

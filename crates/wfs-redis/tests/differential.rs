@@ -297,6 +297,75 @@ async fn suite(codec: CodecKind) {
     }];
     sp.start_index = 5;
     check(&r, &m, "bbox+tag-sort-speed", sp).await;
+    check(
+        &r,
+        &m,
+        "bbox+tag+numeric+time",
+        q(Filter::And(vec![
+            bbox(-20.0, -15.0, 20.0, 15.0),
+            cmp("kind", CmpOp::Eq, "ship"),
+            Filter::Between {
+                property: "speed".into(),
+                lower: "5".into(),
+                upper: "30".into(),
+            },
+            cmp("t", CmpOp::Ge, base + hour + 1234),
+        ])),
+    )
+    .await;
+    check(
+        &r,
+        &m,
+        "numeric+tag-in",
+        q(Filter::And(vec![
+            Filter::Between {
+                property: "speed".into(),
+                lower: "10".into(),
+                upper: "11".into(),
+            },
+            Filter::Or(vec![
+                cmp("kind", CmpOp::Eq, "plane"),
+                cmp("kind", CmpOp::Eq, "drone"),
+            ]),
+        ])),
+    )
+    .await;
+    for (label, f, d, start, count) in [
+        (
+            "walk-desc-bbox",
+            bbox(-25.0, -20.0, 25.0, 20.0),
+            true,
+            0u64,
+            40u64,
+        ),
+        (
+            "walk-asc-bbox-paged",
+            bbox(-25.0, -20.0, 25.0, 20.0),
+            false,
+            30,
+            25,
+        ),
+        (
+            "walk-desc-tag-time",
+            Filter::And(vec![
+                cmp("kind", CmpOp::Eq, "drone"),
+                cmp("t", CmpOp::Ge, base + 2 * hour),
+            ]),
+            true,
+            5,
+            60,
+        ),
+        ("walk-desc-all", Filter::Include, true, 0, 300),
+    ] {
+        let mut wq = q(f);
+        wq.sort_by = vec![SortBy {
+            property: "speed".into(),
+            descending: d,
+        }];
+        wq.start_index = start;
+        wq.count = Some(count);
+        check(&r, &m, label, wq).await;
+    }
     let mut big = q(Filter::Include);
     big.count = Some(5000);
     big.sort_by = vec![

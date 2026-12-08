@@ -130,10 +130,14 @@ impl WfsService {
     }
 
     fn parse(&self, raw: &RawRequest) -> (Result<Request, WfsError>, Option<Kvp>) {
-        let form = raw.content_type.is_some_and(|c| {
-            c.to_ascii_lowercase()
-                .starts_with("application/x-www-form-urlencoded")
-        });
+        // A body that starts with '<' is XML whatever the declared content type
+        // (`curl --data` and some clients label XML as form data).
+        let looks_xml = raw.body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<');
+        let form = !looks_xml
+            && raw.content_type.is_some_and(|c| {
+                c.to_ascii_lowercase()
+                    .starts_with("application/x-www-form-urlencoded")
+            });
         if raw.post && !form && !raw.body.iter().all(|b| b.is_ascii_whitespace()) {
             return (parse_xml_request(raw.body), None);
         }

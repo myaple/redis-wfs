@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Load N synthetic records into a local Redis and run the HTTP benchmark suite.
 #
-#   scripts/bench.sh [records] [codec: hash|json] [duration-seconds] [concurrency]
+#   scripts/bench.sh [records] [codec: json|hash] [duration-seconds] [concurrency]
 #
 # Requires a running Redis (REDIS_URL, default redis://127.0.0.1:6379) with enough
 # memory (~1 KB per record with the example schema). The database is FLUSHED.
@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 RECORDS=${1:-1000000}
-CODEC=${2:-hash}
+CODEC=${2:-json}
 DURATION=${3:-10}
 CONCURRENCY=${4:-32}
 REDIS_URL=${REDIS_URL:-redis://127.0.0.1:6379}
@@ -17,7 +17,7 @@ OUT=${OUT:-target/bench}
 mkdir -p "$OUT"
 
 CFG="$OUT/config-$CODEC.toml"
-sed "s/^codec = \"hash\"/codec = \"$CODEC\"/" config/example.toml > "$CFG"
+sed "s/^codec = \"[a-z]*\"/codec = \"$CODEC\"/" config/example.toml > "$CFG"
 
 cargo build --release --locked -p wfs-server -p wfs-bench
 BIN=target/release

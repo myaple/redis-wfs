@@ -33,7 +33,8 @@ default_count = 1000        # features per response when the request gives no CO
 max_count = 1000000         # hard cap per response
 max_candidates = 20000000   # refuse queries whose index candidate set is larger than this
 fetch_batch = 1000          # records per pipelined fetch
-max_spatial_ranges = 32     # Z-order ranges per bbox scan per bucket
+max_spatial_ranges = 32     # initial Z-order ranges per bbox scan per bucket
+max_refined_ranges = 1024   # ceiling for adaptive refinement of dense bounding boxes
 
 [[feature_types]]
 name = "observations"
@@ -71,5 +72,5 @@ fields = [
 key_prefix = "wfs"
 bucket_seconds = 3600        # one index partition per hour
 retention_seconds = 86400    # records older than 24h are hidden (and expire in Redis)
-codec = "hash"               # "hash" (HSET per record) or "json" (one JSON string per record)
+codec = "json"               # "json" (one JSON string per record, fastest to serve) or "hash" (HSET per record)
 geometry = { encoding = "lonlat", lon_field = "lon", lat_field = "lat" }

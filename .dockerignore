@@ -1,0 +1,5 @@
+target
+vendor
+.git
+.github
+**/*.rs.bk

@@ -38,6 +38,9 @@ pub struct HttpArgs {
     /// Request gzip responses.
     #[arg(long)]
     gzip: bool,
+    /// Time field; time-window scenarios are anchored at its newest value in the data.
+    #[arg(long, default_value = "observed_at")]
+    time_field: String,
     /// List scenarios and exit.
     #[arg(long)]
     list: bool,
@@ -252,7 +255,7 @@ const SCENARIOS: &[(&str, &str, Gen)] = &[
 ];
 
 fn returned(body: &[u8]) -> u64 {
-    let s = String::from_utf8_lossy(&body[body.len().saturating_sub(400)..]);
+    let s = String::from_utf8_lossy(&body[body.len().saturating_sub(4096)..]);
     let head = String::from_utf8_lossy(&body[..body.len().min(1200)]);
     for (hay, key) in [
         (&s, "\"numberReturned\":"),
@@ -268,6 +271,26 @@ fn returned(body: &[u8]) -> u64 {
         }
     }
     u64::from(body.starts_with(b"{\"type\":\"Feature\"") || head.contains("gml:id="))
+}
+
+/// Newest value of the time field in the served data (so that time-window scenarios
+/// hit data even when the dataset was loaded a while ago).
+async fn newest_time(client: &Client<HttpConnector, Full<Bytes>>, a: &HttpArgs) -> Option<i64> {
+    let url = format!(
+        "{}?service=WFS&version=2.0.0&request=GetFeature&typeNames={}&count=1&sortBy={}+DESC&outputFormat=application/json",
+        a.url,
+        enc(&a.type_name),
+        enc(&a.time_field)
+    );
+    let req = Request::builder()
+        .uri(url)
+        .body(Full::new(Bytes::new()))
+        .ok()?;
+    let resp = client.request(req).await.ok()?;
+    let body = resp.into_body().collect().await.ok()?.to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    let t = v["features"][0]["properties"][a.time_field.as_str()].as_str()?;
+    wfs_core::time::parse_timestamp(t)
 }
 
 pub async fn run(a: HttpArgs) -> Result<(), String> {
@@ -292,13 +315,14 @@ pub async fn run(a: HttpArgs) -> Result<(), String> {
     let client: Client<HttpConnector, Full<Bytes>> = Client::builder(TokioExecutor::new())
         .pool_max_idle_per_host(a.concurrency * 2)
         .build(conn);
+    let now = newest_time(&client, &a).await.unwrap_or_else(now_millis);
     println!("| scenario | req/s | p50 ms | p90 ms | p99 ms | features/s | MB/s | errors |");
     println!("|---|---:|---:|---:|---:|---:|---:|---:|");
     for (name, _desc, make) in selected {
         let ctx = Arc::new(Ctx {
             tn: a.type_name.clone(),
             max_id: a.max_id,
-            now: now_millis(),
+            now,
         });
         // Warm-up.
         let deadline = Instant::now() + Duration::from_secs_f64(a.duration);
@@ -335,6 +359,8 @@ pub async fn run(a: HttpArgs) -> Result<(), String> {
                     match client.request(req).await {
                         Ok(resp) => {
                             let ok = resp.status().is_success();
+                            // GetFeatureById on an id that has aged off: a correct answer.
+                            let miss = resp.status() == hyper::StatusCode::NOT_FOUND;
                             match resp.into_body().collect().await {
                                 Ok(body) => {
                                     let body = body.to_bytes();
@@ -344,7 +370,7 @@ pub async fn run(a: HttpArgs) -> Result<(), String> {
                                         if !gzip {
                                             feats += returned(&body);
                                         }
-                                    } else {
+                                    } else if !miss {
                                         errors += 1;
                                         if errors == 1 {
                                             eprintln!(

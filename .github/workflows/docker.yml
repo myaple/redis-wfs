@@ -1,0 +1,105 @@
+name: Container
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Image name (lowercase)
+        run: echo "IMAGE=${IMAGE,,}" >> "$GITHUB_ENV"
+
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - uses: docker/metadata-action@v5
+        id: meta-slim
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: suffix=-slim,onlatest=true
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      # Build the full image (toolchain + source + vendored deps) and load it locally.
+      # The Dockerfile's build stage already compiles with --network=none.
+      - name: Build full image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: full
+          load: true
+          tags: redis-wfs:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify offline rebuild inside the image (no network)
+        run: docker run --rm --network none redis-wfs:ci rebuild
+
+      - name: Smoke test the image against Redis
+        run: |
+          docker network create wfs
+          docker run -d --name redis --network wfs redis:7.4-alpine
+          docker run -d --name wfs --network wfs -p 8080:8080 -e REDIS_URL=redis://redis:6379 redis-wfs:ci
+          for i in $(seq 60); do curl -sf http://127.0.0.1:8080/ready && break; sleep 1; done
+          curl -sf 'http://127.0.0.1:8080/wfs?service=WFS&request=GetCapabilities' | grep -q 'WFS_Capabilities'
+          curl -sf 'http://127.0.0.1:8080/wfs?service=WFS&version=2.0.0&request=GetFeature&typeNames=wfs_redis:observations&count=1&outputFormat=application/json' | grep -q FeatureCollection
+          docker logs wfs
+
+      - name: Log in to ghcr.io
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push full image
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: full
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+
+      - name: Push slim image
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: slim
+          push: true
+          tags: ${{ steps.meta-slim.outputs.tags }}
+          labels: ${{ steps.meta-slim.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
