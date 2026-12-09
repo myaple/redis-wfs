@@ -106,6 +106,60 @@ The levers, in order of impact:
    decoding and encoding. Here it competes with Redis and the load generator.
 4. Narrower queries: clients that send a time window touch only the matching buckets.
 
+## FlatGeobuf vs GeoJSON
+
+`outputFormat=application/flatgeobuf` returns a FlatGeobuf file: header with
+schema, CRS, envelope and WFS paging metadata, then one feature per record, with
+no spatial index. The encoder writes FlatBuffers directly into the response
+buffer and uses no temp files. GDAL's FlatGeobuf driver and the reference
+`flatgeobuf` crate read the output with the same features, field types, CRS and
+bounds as the GeoJSON response. The bench decodes one response per worker in
+full to keep checking this.
+
+### Encoder alone (`wfs-bench encode`, 19 fields, one core, no Redis/HTTP)
+
+| features | format | encode ms | ns/feature | body MB | bytes/feature | gzip ms | gzip bytes/feature |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 10k | GML 3.2 | 11.3 | 1129 | 9.29 | 929 | 27.8 | 131 |
+| 10k | GeoJSON | 15.7 | 1565 | 5.41 | 541 | 26.2 | 112 |
+| 10k | **FlatGeobuf** | **4.2** | **419** | **3.33** | **333** | 26.5 | 123 |
+| 100k | GML 3.2 | 153.8 | 1538 | 93.17 | 932 | 299.4 | 131 |
+| 100k | GeoJSON | 138.1 | 1381 | 54.23 | 542 | 240.1 | 112 |
+| 100k | **FlatGeobuf** | **56.6** | **566** | **33.43** | **334** | 272.7 | 124 |
+
+### End to end at 10M records (same scenarios, only `outputFormat` differs)
+
+| scenario | GeoJSON | FlatGeobuf |
+|---|---:|---:|
+| 1° box, 1k features, c=1, p50 / p99 | 69.4 / 113.0 ms | 67.1 / 85.3 ms |
+| last 15 min, 1k features, c=1, p50 / p99 | 9.2 / 15.7 ms | 9.7 / 13.5 ms |
+| 20° box, 10k features, c=1, p50 / p99 | 165 / 790 ms | 147 / 687 ms |
+| last 15 min, 1k features, c=32 | 323 req/s, 176 MB/s | 320 req/s, 108 MB/s |
+| 20° box, 10k features, c=32 | 114k features/s, 62 MB/s | 113k features/s, 38 MB/s |
+| bulk 100k pages, c=4 | 220k features/s, 120 MB/s | 240k features/s, 81 MB/s |
+| last 15 min, 1k, c=32, gzip | 273 req/s, 31 MB/s | 276 req/s, 35 MB/s |
+
+### Verdict
+
+* **Encoding is 2.5 to 3.7× cheaper.** FlatGeobuf writes doubles and integers as
+  bytes. It skips float-to-text formatting, string escaping and key names.
+* **Uncompressed bodies are 38% smaller than GeoJSON (64% smaller than GML).**
+  This is where FlatGeobuf helps most: on fast internal links without gzip, the
+  same features use ~40% less bandwidth. Clients also parse less. FlatGeobuf
+  needs no JSON parse and can stream features as they arrive.
+* **Request throughput barely moves.** At 10M records, fetching and decoding
+  records from Redis takes 85 to 95% of a request. Saving ~11 ms of encoding
+  per 10k features shows up only at the tail (p99 −15 to −20%) and in bulk
+  export (+9%).
+* **With gzip, GeoJSON wins on size.** Repeated JSON keys compress very well.
+  Gzipped GeoJSON is ~10% smaller than gzipped FlatGeobuf, and gzip costs more
+  CPU than either encoder.
+
+**Recommendation:** use FlatGeobuf for machine clients on internal networks
+(GDAL/QGIS, analytics pipelines, bulk export), with gzip off. Keep GeoJSON, with
+gzip on, for browsers and WAN clients. Both formats stay available, and
+GeoJSON/GML remain the WFS-standard defaults.
+
 ## Planner optimizations measured along the way
 
 These are single-request Redis CPU or throughput numbers on the same machine,
@@ -132,4 +186,7 @@ docker run -d --name redis --network host redis:7.4-alpine redis-server --save "
 scripts/bench.sh 10000000 json 10 32          # load + full suite (FLUSHES the database)
 target/release/wfs-bench http -c 1 --duration 5 --max-id 10000000   # latency
 target/release/wfs-bench http -c 4 --duration 20 --scenarios global_json_100k
+target/release/wfs-bench http -c 1 --duration 10 --max-id 10000000 \
+  --scenarios bbox1_json_1k,bbox1_fgb_1k,bbox20_json_10k,bbox20_fgb_10k
+target/release/wfs-bench encode -c config/example.toml -f 100000   # encoders only
 ```

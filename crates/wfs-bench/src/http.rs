@@ -252,9 +252,99 @@ const SCENARIOS: &[(&str, &str, Gen)] = &[
             }
         },
     ),
+    (
+        "bbox1_fgb_1k",
+        "1x1 deg bbox at a hotspot, FlatGeobuf, count=1000",
+        |r, c| {
+            let (a, b, d, e) = hotspot_bbox(r, 1.0);
+            Spec {
+                post: None,
+                query: kvp(
+                    c,
+                    &format!("bbox={a},{b},{d},{e},EPSG:4326&count=1000&outputFormat={FGB}"),
+                ),
+            }
+        },
+    ),
+    (
+        "recent15m_fgb_1k",
+        "TIME = last 15 min (newest first), FlatGeobuf, count=1000",
+        |_, c| {
+            let t = format!(
+                "{}/{}",
+                format_timestamp(c.now - 15 * 60_000),
+                format_timestamp(c.now)
+            );
+            Spec {
+                post: None,
+                query: kvp(
+                    c,
+                    &format!(
+                        "time={}&sortBy=observed_at+DESC&count=1000&outputFormat={FGB}",
+                        enc(&t)
+                    ),
+                ),
+            }
+        },
+    ),
+    (
+        "bbox20_fgb_10k",
+        "20x20 deg bbox, FlatGeobuf, count=10000",
+        |r, c| {
+            let (a, b, d, e) = hotspot_bbox(r, 20.0);
+            Spec {
+                post: None,
+                query: kvp(
+                    c,
+                    &format!("bbox={a},{b},{d},{e},EPSG:4326&count=10000&outputFormat={FGB}"),
+                ),
+            }
+        },
+    ),
+    (
+        "global_fgb_100k",
+        "no filter, FlatGeobuf, count=100000 (bulk export throughput)",
+        |r, c| {
+            let start = r.below(1_000_000);
+            Spec {
+                post: None,
+                query: kvp(
+                    c,
+                    &format!("count=100000&startIndex={start}&outputFormat={FGB}"),
+                ),
+            }
+        },
+    ),
 ];
 
+const FGB: &str = "application/flatgeobuf";
+
+/// Fully decodes a FlatGeobuf body with the reference reader; returns the
+/// feature count after checking it against the header.
+fn validate_fgb(body: &[u8]) -> Result<u64, String> {
+    use flatgeobuf::{FallibleStreamingIterator, FgbReader};
+    let mut cur = std::io::Cursor::new(body);
+    let rd = FgbReader::open(&mut cur).map_err(|e| e.to_string())?;
+    let declared = rd.header().features_count();
+    let mut it = rd.select_all_seq().map_err(|e| e.to_string())?;
+    let mut n = 0u64;
+    while let Some(f) = it.next().map_err(|e| e.to_string())? {
+        f.geometry().ok_or("feature without geometry")?;
+        n += 1;
+    }
+    if n != declared {
+        return Err(format!("decoded {n} features, header says {declared}"));
+    }
+    Ok(n)
+}
+
 fn returned(body: &[u8]) -> u64 {
+    if body.starts_with(&fgb_magic()) {
+        let mut cur = std::io::Cursor::new(body);
+        return flatgeobuf::FgbReader::open(&mut cur)
+            .map(|r| r.header().features_count())
+            .unwrap_or(0);
+    }
     let s = String::from_utf8_lossy(&body[body.len().saturating_sub(4096)..]);
     let head = String::from_utf8_lossy(&body[..body.len().min(1200)]);
     for (hay, key) in [
@@ -337,6 +427,7 @@ pub async fn run(a: HttpArgs) -> Result<(), String> {
                 let mut rng = Rng::new(w as u64 * 7919 + 1);
                 let mut lat = Vec::with_capacity(4096);
                 let (mut bytes, mut feats, mut errors) = (0u64, 0u64, 0u64);
+                let mut validated = false;
                 while Instant::now() < deadline {
                     let spec = make(&mut rng, &ctx);
                     let mut b = Request::builder();
@@ -369,6 +460,13 @@ pub async fn run(a: HttpArgs) -> Result<(), String> {
                                     if ok {
                                         if !gzip {
                                             feats += returned(&body);
+                                            if !validated && body.starts_with(&fgb_magic()) {
+                                                validated = true;
+                                                if let Err(e) = validate_fgb(&body) {
+                                                    errors += 1;
+                                                    eprintln!("invalid FlatGeobuf: {e}");
+                                                }
+                                            }
                                         }
                                     } else if !miss {
                                         errors += 1;
@@ -425,4 +523,8 @@ pub async fn run(a: HttpArgs) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn fgb_magic() -> [u8; 8] {
+    [b'f', b'g', b'b', 3, b'f', b'g', b'b', 0]
 }

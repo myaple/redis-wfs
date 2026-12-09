@@ -35,10 +35,17 @@ pub struct RawRequest<'a> {
 pub struct WfsResponse {
     pub status: u16,
     pub content_type: &'static str,
-    pub body: String,
+    pub body: Vec<u8>,
     /// Short operation name for logging/metrics.
     pub operation: &'static str,
     pub features: usize,
+}
+
+impl WfsResponse {
+    /// Body as text (lossy for binary formats); mainly for tests and logs.
+    pub fn text(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.body)
+    }
 }
 
 /// Limits applied by the protocol layer.
@@ -121,7 +128,7 @@ impl WfsService {
                 WfsResponse {
                     status: e.code.http_status(),
                     content_type: xml_ct(version_hint),
-                    body: e.to_xml(version_hint),
+                    body: e.to_xml(version_hint).into_bytes(),
                     operation: "Exception",
                     features: 0,
                 }
@@ -170,7 +177,8 @@ impl WfsService {
                     version,
                     &sections,
                     self.limits.default_count,
-                ),
+                )
+                .into_bytes(),
                 operation: "GetCapabilities",
                 features: 0,
             }),
@@ -194,7 +202,8 @@ impl WfsService {
                         OutputFormat::Gml32 => "application/gml+xml; version=3.2",
                         _ => "text/xml; subtype=gml/3.1.1",
                     },
-                    body: docs::describe_feature_type(&self.meta, &refs, output_format),
+                    body: docs::describe_feature_type(&self.meta, &refs, output_format)
+                        .into_bytes(),
                     operation: "DescribeFeatureType",
                     features: 0,
                 })
@@ -204,7 +213,7 @@ impl WfsService {
                 Ok(WfsResponse {
                     status: 200,
                     content_type: xml_ct(version),
-                    body: docs::list_stored_queries(&self.meta, &types),
+                    body: docs::list_stored_queries(&self.meta, &types).into_bytes(),
                     operation: "ListStoredQueries",
                     features: 0,
                 })
@@ -220,7 +229,7 @@ impl WfsService {
                 Ok(WfsResponse {
                     status: 200,
                     content_type: xml_ct(version),
-                    body: docs::describe_stored_queries(&self.meta, &types),
+                    body: docs::describe_stored_queries(&self.meta, &types).into_bytes(),
                     operation: "DescribeStoredQueries",
                     features: 0,
                 })
@@ -403,7 +412,10 @@ impl WfsService {
             Some(k)
                 if !gf.hits
                     && (gf.version == Version::V200
-                        || gf.output_format == OutputFormat::GeoJson) =>
+                        || matches!(
+                            gf.output_format,
+                            OutputFormat::GeoJson | OutputFormat::FlatGeobuf
+                        )) =>
             {
                 let more = match number_matched {
                     Some(m) => gf.start_index + number_returned < m,
@@ -444,9 +456,16 @@ impl WfsService {
         let p = &self.meta.namespace_prefix;
         let uri = &self.meta.namespace_uri;
         let body = match gf.output_format {
-            OutputFormat::Gml311 => encode::gml311_collection(p, uri, &blocks, &info, gf.hits),
-            OutputFormat::Gml32 => encode::gml32_collection(p, uri, &blocks, &info, gf.hits),
-            OutputFormat::GeoJson => encode::geojson_collection(&blocks, &info, gf.hits),
+            OutputFormat::Gml311 => {
+                encode::gml311_collection(p, uri, &blocks, &info, gf.hits).into_bytes()
+            }
+            OutputFormat::Gml32 => {
+                encode::gml32_collection(p, uri, &blocks, &info, gf.hits).into_bytes()
+            }
+            OutputFormat::GeoJson => {
+                encode::geojson_collection(&blocks, &info, gf.hits).into_bytes()
+            }
+            OutputFormat::FlatGeobuf => crate::fgb::flatgeobuf_collection(&blocks, &info, gf.hits),
         };
         Ok(WfsResponse {
             status: 200,
@@ -500,20 +519,34 @@ impl WfsService {
                         &crs,
                     );
                     s.push('\n');
-                    s
+                    s.into_bytes()
+                }
+                OutputFormat::FlatGeobuf => {
+                    let ts = Self::time_now();
+                    let info = CollectionInfo {
+                        number_matched: Some(1),
+                        number_returned: 1,
+                        time_stamp: &ts,
+                        next: None,
+                        previous: None,
+                        schema_location: "",
+                    };
+                    crate::fgb::flatgeobuf_collection(std::slice::from_ref(&block), &info, false)
                 }
                 OutputFormat::Gml311 => encode::gml_standalone_feature(
                     &self.meta.namespace_prefix,
                     &self.meta.namespace_uri,
                     &block,
                     Gml::V311,
-                ),
+                )
+                .into_bytes(),
                 OutputFormat::Gml32 => encode::gml_standalone_feature(
                     &self.meta.namespace_prefix,
                     &self.meta.namespace_uri,
                     &block,
                     Gml::V32,
-                ),
+                )
+                .into_bytes(),
             };
             return Ok(WfsResponse {
                 status: 200,
@@ -633,7 +666,7 @@ impl WfsService {
         Ok(WfsResponse {
             status: 200,
             content_type: "application/gml+xml; version=3.2",
-            body: out,
+            body: out.into_bytes(),
             operation: "GetPropertyValue",
             features: returned as usize,
         })
@@ -748,9 +781,48 @@ mod tests {
             )
             .await;
             assert_eq!(r.status, 200);
-            assert!(r.body.contains("ns:obs"));
-            crate::xml::parse(r.body.as_bytes()).unwrap();
+            assert!(r.text().contains("ns:obs"));
+            crate::xml::parse(&r.body).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn get_feature_flatgeobuf() {
+        use flatgeobuf::{FallibleStreamingIterator, FgbReader};
+        let s = service();
+        let r = get(
+            &s,
+            "service=WFS&version=2.0.0&request=GetFeature&typeNames=ns:obs&count=3&startIndex=3&outputFormat=application/flatgeobuf",
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert_eq!(r.content_type, "application/flatgeobuf");
+        assert_eq!(r.features, 3);
+        let mut cur = std::io::Cursor::new(&r.body);
+        let rd = FgbReader::open(&mut cur).unwrap();
+        assert_eq!(rd.header().features_count(), 3);
+        let meta: serde_json::Value =
+            serde_json::from_str(rd.header().metadata().unwrap()).unwrap();
+        assert_eq!(meta["numberMatched"], 20);
+        assert!(meta["next"].as_str().unwrap().contains("startIndex=6"));
+        assert!(meta["previous"].is_string());
+        let mut it = rd.select_all_seq().unwrap();
+        let mut n = 0;
+        while it.next().unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 3);
+
+        // GetFeatureById and capabilities advertise/accept it too.
+        let r = get(
+            &s,
+            "service=WFS&version=2.0.0&request=GetFeature&storedQuery_id=urn:ogc:def:query:OGC-WFS::GetFeatureById&ID=obs.4&outputFormat=fgb",
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert!(r.body.starts_with(&crate::fgb::MAGIC));
+        let r = get(&s, "service=WFS&request=GetCapabilities&version=2.0.0").await;
+        assert!(r.text().contains("application/flatgeobuf"));
     }
 
     #[tokio::test]
@@ -761,21 +833,27 @@ mod tests {
             "service=WFS&version=2.0.0&request=GetFeature&typeNames=ns:obs&count=3&startIndex=3",
         )
         .await;
-        assert_eq!(r.status, 200, "{}", r.body);
-        assert!(r.body.contains("numberMatched=\"20\" numberReturned=\"3\""));
-        assert!(r.body.contains("next=\"http://localhost/wfs?"));
-        assert!(r.body.contains("previous="));
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert!(
+            r.text()
+                .contains("numberMatched=\"20\" numberReturned=\"3\"")
+        );
+        assert!(r.text().contains("next=\"http://localhost/wfs?"));
+        assert!(r.text().contains("previous="));
         let r = get(&s, "service=WFS&version=1.1.0&request=GetFeature&typeName=obs&maxFeatures=2&outputFormat=application/json").await;
-        let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&r.text()).unwrap();
         assert_eq!(v["features"].as_array().unwrap().len(), 2);
         let r = get(
             &s,
             "service=WFS&version=2.0.0&request=GetFeature&typeNames=obs&resultType=hits",
         )
         .await;
-        assert!(r.body.contains("numberMatched=\"20\" numberReturned=\"0\""));
+        assert!(
+            r.text()
+                .contains("numberMatched=\"20\" numberReturned=\"0\"")
+        );
         let r = get(&s, "service=WFS&version=2.0.0&request=GetFeature&typeNames=obs&bbox=0,0,2,5,EPSG:4326&count=100").await;
-        assert!(r.body.contains("numberMatched=\"3\""), "{}", r.body);
+        assert!(r.text().contains("numberMatched=\"3\""), "{}", r.text());
     }
 
     #[tokio::test]
@@ -787,19 +865,19 @@ mod tests {
         )
         .await;
         assert_eq!(r.status, 400);
-        assert!(r.body.contains("InvalidParameterValue"));
+        assert!(r.text().contains("InvalidParameterValue"));
         let r = get(&s, "service=WFS&version=2.0.0&request=GetFeature&storedQuery_id=urn:ogc:def:query:OGC-WFS::GetFeatureById&ID=obs.4").await;
         assert_eq!(r.status, 200);
-        assert!(r.body.contains("gml:id=\"obs.4\""));
+        assert!(r.text().contains("gml:id=\"obs.4\""));
         let r = get(&s, "service=WFS&version=2.0.0&request=GetFeature&storedQuery_id=urn:ogc:def:query:OGC-WFS::GetFeatureById&ID=obs.400").await;
         assert_eq!(r.status, 404);
         let r = get(&s, "service=WFS&version=2.0.0&request=ListStoredQueries").await;
-        assert!(r.body.contains(GET_FEATURE_BY_ID));
+        assert!(r.text().contains(GET_FEATURE_BY_ID));
         let r = get(&s, "service=WFS&version=2.0.0&request=GetPropertyValue&typeNames=obs&valueReference=kind&count=2").await;
         assert!(
-            r.body.contains("<wfs:member>ship</wfs:member>"),
+            r.text().contains("<wfs:member>ship</wfs:member>"),
             "{}",
-            r.body
+            r.text()
         );
         let r = get(
             &s,
@@ -807,7 +885,7 @@ mod tests {
         )
         .await;
         assert!(
-            r.body
+            r.text()
                 .contains("<xsd:element name=\"obs\" type=\"ns:obsType\"")
         );
         let r = get(
@@ -815,15 +893,15 @@ mod tests {
             "service=WFS&version=2.0.0&request=GetFeature&typeNames=obs&resourceId=obs.1,obs.2",
         )
         .await;
-        assert!(r.body.contains("numberMatched=\"2\""));
+        assert!(r.text().contains("numberMatched=\"2\""));
         let r = get(
             &s,
             "service=WFS&version=2.0.0&request=GetFeature&resourceId=obs.7",
         )
         .await;
-        assert!(r.body.contains("numberMatched=\"1\""), "{}", r.body);
+        assert!(r.text().contains("numberMatched=\"1\""), "{}", r.text());
         let r = get(&s, "service=WFS&version=2.0.0&request=GetFeature&typeNames=obs&time=1970-01-01T00:00:02Z/1970-01-01T00:00:04Z").await;
-        assert!(r.body.contains("numberMatched=\"3\""), "{}", r.body);
+        assert!(r.text().contains("numberMatched=\"3\""), "{}", r.text());
     }
 
     #[tokio::test]
@@ -838,7 +916,7 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        assert!(r.body.contains("numberMatched=\"10\""), "{}", r.body);
+        assert!(r.text().contains("numberMatched=\"10\""), "{}", r.text());
         let r = s
             .handle(RawRequest {
                 post: true,
@@ -848,6 +926,6 @@ mod tests {
             })
             .await;
         assert_eq!(r.status, 400);
-        assert!(r.body.contains("OperationParsingFailed"));
+        assert!(r.text().contains("OperationParsingFailed"));
     }
 }

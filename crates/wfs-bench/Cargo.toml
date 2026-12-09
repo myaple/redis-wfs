@@ -23,6 +23,9 @@ http-body-util.workspace = true
 bytes.workspace = true
 serde_json.workspace = true
 percent-encoding.workspace = true
+flatgeobuf.workspace = true
+wfs-protocol.workspace = true
+flate2.workspace = true
 
 [lints]
 workspace = true

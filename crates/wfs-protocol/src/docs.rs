@@ -194,11 +194,13 @@ pub fn capabilities(
             OutputFormat::Gml32.mime(),
             "text/xml; subtype=gml/3.2",
             OutputFormat::GeoJson.mime(),
+            OutputFormat::FlatGeobuf.mime(),
         ],
         Version::V110 => vec![
             OutputFormat::Gml311.mime(),
             "GML3",
             OutputFormat::GeoJson.mime(),
+            OutputFormat::FlatGeobuf.mime(),
         ],
     };
     let dft_formats: Vec<&str> = match v {

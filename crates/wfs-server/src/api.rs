@@ -60,13 +60,14 @@ impl ApiResponse for WfsHttp {
         MetaResponses {
             responses: vec![
                 MetaResponse {
-                    description: "WFS response: capabilities, XML schema, GML 3.1.1/3.2 or GeoJSON feature collection",
+                    description: "WFS response: capabilities, XML schema, GML 3.1.1/3.2, GeoJSON or FlatGeobuf feature collection",
                     status: Some(200),
                     status_range: None,
                     content: vec![
                         media("application/gml+xml; version=3.2"),
                         media("text/xml; subtype=gml/3.1.1"),
                         media("application/json"),
+                        media("application/flatgeobuf"),
                         media("application/xml"),
                     ],
                     headers: vec![],
@@ -99,7 +100,7 @@ impl IntoResponse for WfsHttp {
         let mut builder = Response::builder()
             .status(status)
             .content_type(self.resp.content_type);
-        let body = self.resp.body.into_bytes();
+        let body = self.resp.body;
         if self.gzip {
             let mut enc = flate2::write::GzEncoder::new(
                 Vec::with_capacity(body.len() / 6),
@@ -276,7 +277,8 @@ impl Api {
         /// e.g. `speed DESC,observed_at ASC`
         #[oai(name = "sortBy")]
         sort_by: Query<Option<String>>,
-        /// `application/gml+xml; version=3.2`, `text/xml; subtype=gml/3.1.1`, `application/json`
+        /// `application/gml+xml; version=3.2`, `text/xml; subtype=gml/3.1.1`, `application/json`,
+        /// `application/flatgeobuf`
         #[oai(name = "outputFormat")]
         output_format: Query<Option<String>>,
         /// `results` or `hits`

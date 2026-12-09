@@ -12,6 +12,7 @@ pub mod docs;
 pub mod encode;
 pub mod error;
 pub mod fes;
+pub mod fgb;
 pub mod meta;
 pub mod request;
 pub mod service;

@@ -16,8 +16,9 @@ features straight out of **Redis**. It is written in pure, safe Rust
 * **It only reads.** Populating Redis is your ingester's job. The
   [data model](docs/DATA_MODEL.md) is the contract, and `FeatureWriter` is a reference
   implementation.
-* **XML and JSON.** GML 3.1.1 (WFS 1.1), GML 3.2 (WFS 2.0) and GeoJSON, gzip-compressed
-  on request.
+* **XML, JSON and FlatGeobuf.** GML 3.1.1 (WFS 1.1), GML 3.2 (WFS 2.0), GeoJSON and
+  binary [FlatGeobuf](https://flatgeobuf.org), gzip-compressed on request. See
+  [BENCHMARKS.md](BENCHMARKS.md#flatgeobuf-vs-geojson) for when FlatGeobuf helps.
 * **Planner that avoids reading records.**
   * Z-order spatial index with interior counting and adaptive range refinement.
   * Points are classified from their index score alone.
@@ -58,7 +59,7 @@ GDAL/OGR (`ogrinfo WFS:http://localhost:8080/wfs`) and other clients at
 | Versions | 1.1.0, 2.0.0 (2.0.2 accepted), with version negotiation |
 | Encodings | KVP (GET and form POST), XML POST |
 | Operations | GetCapabilities, DescribeFeatureType (XSD), GetFeature (`results`/`hits`), GetPropertyValue, ListStoredQueries, DescribeStoredQueries, stored query `GetFeatureById` |
-| Output | GML 3.1.1, GML 3.2, GeoJSON (`outputFormat=application/json`) |
+| Output | GML 3.1.1, GML 3.2, GeoJSON (`outputFormat=application/json`), FlatGeobuf (`outputFormat=application/flatgeobuf`; streaming profile without a spatial index, paging members in the header metadata) |
 | Filters (FES 2.0 / Filter 1.1) | comparison (`PropertyIsEqualTo` … `Between`, `Like`, `Null`, `Nil`), logical (`And`/`Or`/`Not`), spatial (`BBOX`, `Intersects`, `Within`, `Contains`, `Disjoint`, `Equals`, `DWithin`, `Beyond`), temporal (`After`, `Before`, `During`, `TEquals`), `ResourceId`/`FeatureId`/`GmlObjectId` |
 | KVP | `BBOX`, `RESOURCEID`/`FEATUREID`, `FILTER`, `SORTBY`, `PROPERTYNAME`, `COUNT`/`MAXFEATURES`, `STARTINDEX` (with `next`/`previous` links), `SRSNAME`, vendor `TIME=start/end` |
 | CRS | EPSG:4326 (both axis-order conventions per identifier form), CRS84, EPSG:3857 |
@@ -132,7 +133,7 @@ Workspace crates:
 | `wfs-redis` | Redis key schema, Z-order index, query planner, `RecordCodec`s, `FeatureWriter` |
 | `wfs-protocol` | WFS/FES/GML parsing and encoding, capabilities, exceptions; transport-independent |
 | `wfs-server` | poem / poem-openapi HTTP service and the `redis-wfs` binary |
-| `wfs-bench` | synthetic data loader and HTTP load generator |
+| `wfs-bench` | synthetic data loader, HTTP load generator and encoder microbenchmark |
 
 ## Building
 

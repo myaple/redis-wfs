@@ -36,6 +36,9 @@ clap = { version = "4", features = ["derive", "env"] }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 http-body-util = "0.1"
+# Pinned: flatgeobuf requires this exact flatbuffers release.
+flatbuffers = "=25.12.19"
+flatgeobuf = { version = "7.1", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

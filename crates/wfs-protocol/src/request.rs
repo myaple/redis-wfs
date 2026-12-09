@@ -43,6 +43,8 @@ pub enum OutputFormat {
     Gml311,
     Gml32,
     GeoJson,
+    /// FlatGeobuf (binary, <https://flatgeobuf.org>).
+    FlatGeobuf,
 }
 
 impl OutputFormat {
@@ -69,6 +71,9 @@ impl OutputFormat {
             | "geojson"
             | "application/geo+json"
             | "application/vnd.geo+json" => Some(OutputFormat::GeoJson),
+            "application/flatgeobuf" | "application/x-flatgeobuf" | "flatgeobuf" | "fgb" => {
+                Some(OutputFormat::FlatGeobuf)
+            }
             "text/xml" => None, // resolved per version by the caller
             _ => None,
         }
@@ -106,6 +111,7 @@ impl OutputFormat {
             OutputFormat::Gml311 => "text/xml; subtype=gml/3.1.1",
             OutputFormat::Gml32 => "application/gml+xml; version=3.2",
             OutputFormat::GeoJson => "application/json",
+            OutputFormat::FlatGeobuf => "application/flatgeobuf",
         }
     }
 
@@ -471,10 +477,9 @@ pub fn resolve_dft_format(requested: Option<&str>, v: Version) -> Result<OutputF
             Ok(OutputFormat::default_for(v))
         }
         Some(r) => match OutputFormat::parse(r) {
-            Some(OutputFormat::GeoJson) | None => Err(WfsError::invalid(
-                "outputFormat",
-                format!("unsupported schema format '{r}'"),
-            )),
+            Some(OutputFormat::GeoJson | OutputFormat::FlatGeobuf) | None => Err(
+                WfsError::invalid("outputFormat", format!("unsupported schema format '{r}'")),
+            ),
             Some(f) => Ok(f),
         },
     }
